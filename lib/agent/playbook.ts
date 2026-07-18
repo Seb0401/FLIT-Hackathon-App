@@ -1,6 +1,7 @@
 import { decideCase, type CaseDecision, type FarmerContext } from "@/lib/agent/case-policy";
 import { assessPotatoImages, type DetectedLesion, type VisionAssessment } from "@/lib/agent/vision-v2";
 import { getWeatherForecast, type WeatherForecast } from "@/lib/agent/weather";
+import { getSecondaryOpinion, resolveAgreement, type SecondaryOpinion } from "@/lib/agent/secondary-opinion";
 
 export interface AgentInput {
   caseId: string;
@@ -27,6 +28,7 @@ export type AgentStepEvent =
   | { step: "image-quality"; status: "done"; data: VisionAssessment["quality"] }
   | { step: "lesion-detection"; status: "done"; data: { lesions: DetectedLesion[] } }
   | { step: "visual-assessment"; status: "done"; data: VisionAssessment }
+  | { step: "secondary-opinion"; status: "done"; data: SecondaryOpinion }
   | { step: "weather"; status: "done"; data: WeatherForecast }
   | { step: "policy"; status: "done"; data: CaseDecision }
   | { step: "error"; message: string };
@@ -54,6 +56,7 @@ export function createAnalysisPlan(input: AgentInput): AnalysisPlan {
       { id: "quality", title: "Validar la evidencia", method: "Medir enfoque, luz, encuadre y visibilidad del follaje.", reason: "No continuar si la foto induce una falsa certeza.", tool: "vision.quality" },
       { id: "detect", title: "Localizar manchas", method: "Detectar hasta 8 lesiones y obtener cajas normalizadas sobre la foto.", reason: "Hacer visible qué píxeles sostienen la evaluación.", tool: "vision.detect" },
       { id: "differentiate", title: "Hacer diagnóstico diferencial", method: "Comparar solo rancha, alternariosis, sana, otro problema o incierto.", reason: "Mantener el alcance científico v1.", tool: "vision.classify" },
+      { id: "second-opinion", title: "Contrastar con un modelo externo", method: "Consultar un modelo pre-entrenado de terceros (PlantVillage) como segunda opinión.", reason: "Sumar una señal independiente sin reemplazar el diagnóstico principal.", tool: "huggingface.image-classification" },
       ...(followUp ? [{ id: "compare", title: "Comparar seguimiento", method: "Comparar extensión e intensidad aparente con la foto inicial.", reason: "Medir tendencia sin asumir que fotos distintas son comparables.", tool: "vision.compare" }] : []),
       { id: "context", title: "Consultar contexto útil", method: input.latitude !== undefined ? "Consultar pronóstico local por GPS." : "Continuar sin clima y declarar la ausencia.", reason: "Aportar contexto sin convertirlo en un disparador crítico.", tool: input.latitude !== undefined ? "open-meteo.forecast" : "no-tool" },
       { id: "decide", title: "Aplicar política de seguridad", method: "Evaluar umbrales, propagación, extensión y tendencia.", reason: "Emitir acción de hoy, seguimiento o escalamiento auditable.", tool: "policy.decide" },
@@ -70,6 +73,9 @@ export async function* runAgentPipeline(input: AgentInput): AsyncGenerator<Agent
   const isFollowUp = Boolean(input.baselineImageBase64);
   yield { step: "analysis-plan", status: "done", data: createAnalysisPlan(input) };
   yield { step: "case-opened", status: "done", data: { caseId: input.caseId, isFollowUp } };
+  // Se dispara antes del await del diagnóstico principal para que corra en paralelo con Gemini
+  // y no sume latencia al camino feliz; getSecondaryOpinion nunca rechaza (se degrada sola).
+  const secondaryPromise = getSecondaryOpinion({ imageBase64: input.imageBase64 });
   let assessment: VisionAssessment;
   try {
     assessment = await assessPotatoImages({
@@ -84,9 +90,11 @@ export async function* runAgentPipeline(input: AgentInput): AsyncGenerator<Agent
   yield { step: "image-quality", status: "done", data: assessment.quality };
   yield { step: "lesion-detection", status: "done", data: { lesions: assessment.lesions } };
   yield { step: "visual-assessment", status: "done", data: assessment };
+  const secondaryOpinion = resolveAgreement(await secondaryPromise, assessment.classification);
+  yield { step: "secondary-opinion", status: "done", data: secondaryOpinion };
   const weather = input.latitude !== undefined && input.longitude !== undefined
     ? await getWeatherForecast({ latitude: input.latitude, longitude: input.longitude })
     : unavailableWeather;
   yield { step: "weather", status: "done", data: weather };
-  yield { step: "policy", status: "done", data: decideCase({ assessment, farmer: input.farmer, weather, isFollowUp }) };
+  yield { step: "policy", status: "done", data: decideCase({ assessment, farmer: input.farmer, weather, isFollowUp, secondaryOpinion }) };
 }

@@ -1,0 +1,9 @@
+# torch/torchvision se instalan aparte con el índice de CUDA correcto (ver README.md) —
+# no se listan aquí para no pisar esa instalación con la versión CPU-only por defecto de PyPI.
+timm==1.0.11
+datasets==3.1.0
+huggingface_hub==0.26.2
+pillow>=12.0.0
+onnx==1.22.0
+onnxruntime==1.27.0
+tqdm==4.67.0

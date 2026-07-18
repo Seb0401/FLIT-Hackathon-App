@@ -1,5 +1,6 @@
 import type { VisionAssessment } from "@/lib/agent/vision-v2";
 import type { WeatherForecast } from "@/lib/agent/weather";
+import type { SecondaryOpinion } from "@/lib/agent/secondary-opinion";
 
 export const QUALITY_THRESHOLD = 0.55;
 export const MEDIUM_CONFIDENCE_THRESHOLD = 0.6;
@@ -36,14 +37,22 @@ export function decideCase(params: {
   farmer: FarmerContext;
   weather: WeatherForecast;
   isFollowUp: boolean;
+  secondaryOpinion?: SecondaryOpinion;
 }): CaseDecision {
-  const { assessment, farmer, weather, isFollowUp } = params;
+  const { assessment, farmer, weather, isFollowUp, secondaryOpinion } = params;
   const rationale = [
     `Calidad visual ${Math.round(assessment.quality.score * 100)}% (mínimo ${Math.round(QUALITY_THRESHOLD * 100)}%).`,
     `Confianza del clasificador ${Math.round(assessment.confidence * 100)}%.`,
     weather.available
       ? "Pronóstico local consultado como contexto auxiliar; no decide por sí solo."
       : "Pronóstico no disponible; la decisión continúa sin inventar datos.",
+    // Señal de contraste auxiliar (ver secondary-opinion.ts): nunca cambia el estado del caso,
+    // solo se registra en el razonamiento visible, igual que el clima.
+    ...(secondaryOpinion?.available && secondaryOpinion.agreement === "coincide"
+      ? ["Un modelo externo de contraste coincide con la clasificación principal."]
+      : secondaryOpinion?.available && secondaryOpinion.agreement === "difiere"
+        ? ["Un modelo externo de contraste sugiere una clasificación distinta; no cambia la decisión, pero conviene revisarlo."]
+        : []),
   ];
 
   if (!assessment.diagnosable || assessment.quality.score < QUALITY_THRESHOLD) {

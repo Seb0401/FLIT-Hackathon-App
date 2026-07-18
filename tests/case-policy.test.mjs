@@ -54,3 +54,25 @@ test("un seguimiento que empeora se deriva", () => {
   assert.equal(result.status, "escalado");
   assert.match(result.escalationReasons.join(" "), /empeoramiento/i);
 });
+
+test("la segunda opinión que difiere queda en el razonamiento, nunca cambia el estado", () => {
+  const withoutSecondary = decideCase({ assessment: assessment(), farmer, weather, isFollowUp: false });
+  const withDifferingSecondary = decideCase({
+    assessment: assessment(), farmer, weather, isFollowUp: false,
+    secondaryOpinion: {
+      available: true, modelId: "test/model", label: "Potato with Early Blight", score: 0.7,
+      mappedClassification: "alternariosis_compatible", inScope: true, agreement: "difiere",
+      note: "contraste",
+    },
+  });
+  assert.equal(withDifferingSecondary.status, withoutSecondary.status);
+  assert.match(withDifferingSecondary.rationale.join(" "), /modelo externo de contraste sugiere una clasificación distinta/i);
+});
+
+test("una segunda opinión no disponible no aparece en el razonamiento", () => {
+  const result = decideCase({
+    assessment: assessment(), farmer, weather, isFollowUp: false,
+    secondaryOpinion: { available: false, modelId: "test/model", label: null, score: null, mappedClassification: null, inScope: false, agreement: null, note: "no configurada" },
+  });
+  assert.equal(result.rationale.some((line) => /modelo externo/i.test(line)), false);
+});

@@ -12,6 +12,10 @@ const eslintConfig = defineConfig([
     "out/**",
     "build/**",
     "next-env.d.ts",
+    // Runtime de ONNX Runtime Web auto-alojado (archivos de terceros, no se editan).
+    "public/onnx-wasm/**",
+    // Pipeline de fine-tuning en Python (entorno virtual y datos, no es código de la app).
+    "ml/**",
   ]),
 ]);
 
