@@ -1,141 +1,92 @@
-// Orquestación de los 6 pasos del agente (CLAUDE.md §4 y §6, ADR-7).
-// Expone un async generator que emite un evento por paso — la ruta /api/agent lo
-// convierte en streaming SSE para que la UI (mission control) lo pinte en vivo.
-
-import { diagnoseLeafImage, type DiagnosisResult } from "@/lib/agent/vision";
+import { decideCase, type CaseDecision, type FarmerContext } from "@/lib/agent/case-policy";
+import { assessPotatoImages, type DetectedLesion, type VisionAssessment } from "@/lib/agent/vision-v2";
 import { getWeatherForecast, type WeatherForecast } from "@/lib/agent/weather";
-import { resolveCropStage, type CropStageResult } from "@/lib/agent/crop-stage";
-import { getMarketPrice, type MarketPriceResult } from "@/lib/agent/market-price";
 
-export interface ActionPlanInput {
+export interface AgentInput {
+  caseId: string;
   imageBase64: string;
+  baselineImageBase64?: string;
   mediaType: "image/jpeg" | "image/png" | "image/webp";
-  latitude: number;
-  longitude: number;
-  plantingDate: string;
-  potatoVariety?: string;
+  latitude?: number;
+  longitude?: number;
+  farmer: FarmerContext;
 }
 
-export interface ActionPlan {
-  agronomicSteps: string[];
-  climateAggravatesRisk: boolean;
-  sellDecision: "vender ahora" | "esperar" | "sin datos suficientes";
-  sellDecisionReason: string;
-  lowConfidenceWarning: string | null;
+export interface AnalysisPlan {
+  goal: string;
+  mode: "evaluacion_inicial" | "seguimiento";
+  steps: Array<{ id: string; title: string; method: string; reason: string; tool: string }>;
+  availableInputs: string[];
+  missingInputs: string[];
+  stopConditions: string[];
 }
 
 export type AgentStepEvent =
-  | { step: "scanning"; status: "started" }
-  | { step: "diagnosing"; status: "done"; data: DiagnosisResult }
-  | { step: "diagnosing"; status: "not-diagnosable"; data: DiagnosisResult }
+  | { step: "analysis-plan"; status: "done"; data: AnalysisPlan }
+  | { step: "case-opened"; status: "done"; data: { caseId: string; isFollowUp: boolean } }
+  | { step: "image-quality"; status: "done"; data: VisionAssessment["quality"] }
+  | { step: "lesion-detection"; status: "done"; data: { lesions: DetectedLesion[] } }
+  | { step: "visual-assessment"; status: "done"; data: VisionAssessment }
   | { step: "weather"; status: "done"; data: WeatherForecast }
-  | { step: "crop-stage"; status: "done"; data: CropStageResult }
-  | { step: "market-price"; status: "done"; data: MarketPriceResult }
-  | { step: "plan"; status: "done"; data: ActionPlan }
+  | { step: "policy"; status: "done"; data: CaseDecision }
   | { step: "error"; message: string };
 
-const LOW_CONFIDENCE_THRESHOLD = 0.6;
+const unavailableWeather: WeatherForecast = { available: false, days: [], blightRiskNote: null };
 
-function synthesizePlan(params: {
-  diagnosis: DiagnosisResult;
-  weather: WeatherForecast;
-  cropStage: CropStageResult;
-  marketPrice: MarketPriceResult;
-}): ActionPlan {
-  const { diagnosis, weather, cropStage, marketPrice } = params;
-
-  const climateAggravatesRisk =
-    weather.available &&
-    weather.days.some((d) => d.meanRelativeHumidityPct >= 80 && d.maxTempC >= 15 && d.maxTempC <= 25);
-
-  const agronomicSteps: string[] = [];
-
-  if (diagnosis.diseaseId === "rancha") {
-    agronomicSteps.push(
-      "Aplicar fungicida a base de cobre o mancozeb, priorizando follaje nuevo y zonas bajas del campo."
-    );
-    agronomicSteps.push(
-      climateAggravatesRisk
-        ? "Adelantar la aplicación: la humedad y temperatura previstas para los próximos días favorecen la propagación."
-        : "Monitorear cada 3-4 días; las condiciones climáticas previstas no son especialmente favorables para la rancha."
-    );
-  } else if (diagnosis.diseaseId) {
-    agronomicSteps.push(
-      `Validar en campo el diagnóstico de ${diagnosis.diseaseName} y aplicar el manejo recomendado para esa enfermedad.`
-    );
-  }
-
-  agronomicSteps.push(
-    `Etapa actual del cultivo: ${cropStage.stage.name}. ${cropStage.stage.diseaseRiskNote}`
-  );
-
-  let sellDecision: ActionPlan["sellDecision"] = "sin datos suficientes";
-  let sellDecisionReason = "No hay precio de mercado disponible para tomar la decisión.";
-
-  if (marketPrice.available) {
-    if (cropStage.stage.id === "cosecha" || cropStage.stage.id === "maduracion") {
-      if (marketPrice.trend === "bajando") {
-        sellDecision = "vender ahora";
-        sellDecisionReason = `El precio de ${marketPrice.variety} está bajando (S/ ${marketPrice.pricePerKg}/kg, snapshot ${marketPrice.snapshotDate}); esperar podría significar menor ingreso.`;
-      } else if (marketPrice.trend === "subiendo") {
-        sellDecision = "esperar";
-        sellDecisionReason = `El precio de ${marketPrice.variety} está subiendo (S/ ${marketPrice.pricePerKg}/kg, snapshot ${marketPrice.snapshotDate}); esperar unos días podría mejorar el ingreso.`;
-      } else {
-        sellDecision = "vender ahora";
-        sellDecisionReason = `El precio de ${marketPrice.variety} está estable (S/ ${marketPrice.pricePerKg}/kg, snapshot ${marketPrice.snapshotDate}); no hay ventaja clara en esperar.`;
-      }
-    } else {
-      sellDecision = "esperar";
-      sellDecisionReason = `El cultivo aún no está en etapa de cosecha (${cropStage.stage.name}); la decisión de venta se evaluará más adelante.`;
-    }
-  }
-
-  const lowConfidenceWarning =
-    diagnosis.confidence < LOW_CONFIDENCE_THRESHOLD
-      ? "Confianza del diagnóstico baja: se recomienda tomar otra foto o validar en campo antes de invertir en tratamiento."
-      : null;
-
+export function createAnalysisPlan(input: AgentInput): AnalysisPlan {
+  const followUp = Boolean(input.baselineImageBase64);
   return {
-    agronomicSteps,
-    climateAggravatesRisk,
-    sellDecision,
-    sellDecisionReason,
-    lowConfidenceWarning,
+    goal: followUp
+      ? "Comparar la nueva evidencia con la foto inicial y decidir si el cultivo mejora, sigue en vigilancia o requiere un técnico."
+      : "Evaluar una posible rancha con evidencia visual, incertidumbre explícita y una acción segura para hoy.",
+    mode: followUp ? "seguimiento" : "evaluacion_inicial",
+    availableInputs: [
+      "Foto actual de follaje",
+      ...(followUp ? ["Foto inicial de referencia"] : []),
+      "Propagación y extensión declaradas por el productor",
+      ...(input.latitude !== undefined ? ["Coordenadas GPS"] : []),
+    ],
+    missingInputs: [
+      ...(input.latitude === undefined ? ["GPS: opcional; el análisis visual puede continuar"] : []),
+      ...(input.farmer.priorAction === "no_sabe" ? ["Acción previa: pendiente de confirmar"] : []),
+    ],
+    steps: [
+      { id: "quality", title: "Validar la evidencia", method: "Medir enfoque, luz, encuadre y visibilidad del follaje.", reason: "No continuar si la foto induce una falsa certeza.", tool: "vision.quality" },
+      { id: "detect", title: "Localizar manchas", method: "Detectar hasta 8 lesiones y obtener cajas normalizadas sobre la foto.", reason: "Hacer visible qué píxeles sostienen la evaluación.", tool: "vision.detect" },
+      { id: "differentiate", title: "Hacer diagnóstico diferencial", method: "Comparar solo rancha, alternariosis, sana, otro problema o incierto.", reason: "Mantener el alcance científico v1.", tool: "vision.classify" },
+      ...(followUp ? [{ id: "compare", title: "Comparar seguimiento", method: "Comparar extensión e intensidad aparente con la foto inicial.", reason: "Medir tendencia sin asumir que fotos distintas son comparables.", tool: "vision.compare" }] : []),
+      { id: "context", title: "Consultar contexto útil", method: input.latitude !== undefined ? "Consultar pronóstico local por GPS." : "Continuar sin clima y declarar la ausencia.", reason: "Aportar contexto sin convertirlo en un disparador crítico.", tool: input.latitude !== undefined ? "open-meteo.forecast" : "no-tool" },
+      { id: "decide", title: "Aplicar política de seguridad", method: "Evaluar umbrales, propagación, extensión y tendencia.", reason: "Emitir acción de hoy, seguimiento o escalamiento auditable.", tool: "policy.decide" },
+    ],
+    stopConditions: [
+      "Foto por debajo del umbral de calidad: pedir nueva evidencia.",
+      "Propagación rápida, gran extensión, empeoramiento u otro problema: derivar.",
+      "Nunca prescribir producto o dosis desde una foto.",
+    ],
   };
 }
 
-export async function* runAgentPipeline(
-  input: ActionPlanInput
-): AsyncGenerator<AgentStepEvent> {
-  yield { step: "scanning", status: "started" };
-
-  let diagnosis: DiagnosisResult;
+export async function* runAgentPipeline(input: AgentInput): AsyncGenerator<AgentStepEvent> {
+  const isFollowUp = Boolean(input.baselineImageBase64);
+  yield { step: "analysis-plan", status: "done", data: createAnalysisPlan(input) };
+  yield { step: "case-opened", status: "done", data: { caseId: input.caseId, isFollowUp } };
+  let assessment: VisionAssessment;
   try {
-    diagnosis = await diagnoseLeafImage({
+    assessment = await assessPotatoImages({
       imageBase64: input.imageBase64,
+      baselineImageBase64: input.baselineImageBase64,
       mediaType: input.mediaType,
     });
   } catch (error) {
-    yield { step: "error", message: error instanceof Error ? error.message : "Error al diagnosticar la imagen." };
+    yield { step: "error", message: error instanceof Error ? error.message : "No se pudo evaluar la imagen." };
     return;
   }
-
-  if (!diagnosis.diagnosable) {
-    yield { step: "diagnosing", status: "not-diagnosable", data: diagnosis };
-    return;
-  }
-
-  yield { step: "diagnosing", status: "done", data: diagnosis };
-
-  const weather = await getWeatherForecast({ latitude: input.latitude, longitude: input.longitude });
+  yield { step: "image-quality", status: "done", data: assessment.quality };
+  yield { step: "lesion-detection", status: "done", data: { lesions: assessment.lesions } };
+  yield { step: "visual-assessment", status: "done", data: assessment };
+  const weather = input.latitude !== undefined && input.longitude !== undefined
+    ? await getWeatherForecast({ latitude: input.latitude, longitude: input.longitude })
+    : unavailableWeather;
   yield { step: "weather", status: "done", data: weather };
-
-  const cropStage = resolveCropStage({ plantingDate: input.plantingDate });
-  yield { step: "crop-stage", status: "done", data: cropStage };
-
-  const marketPrice = getMarketPrice({ variety: input.potatoVariety });
-  yield { step: "market-price", status: "done", data: marketPrice };
-
-  const plan = synthesizePlan({ diagnosis, weather, cropStage, marketPrice });
-  yield { step: "plan", status: "done", data: plan };
+  yield { step: "policy", status: "done", data: decideCase({ assessment, farmer: input.farmer, weather, isFollowUp }) };
 }
